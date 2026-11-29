@@ -28,14 +28,16 @@ jobs:
           printf 'node_hint=%s host_hint=%s\n' "${NODE_NAME:-${KUBERNETES_NODE_NAME:-}}" "${HOST_IP:-}"
           printf 'docker_daemon: '
           timeout --signal=TERM --kill-after=2s 10s docker info --format 'id={{.ID}} name={{.Name}} version={{.ServerVersion}} storage={{.Driver}}'
-          printf 'Exact prior PR693 container states (absence is inconclusive for daemon identity):\n'
-          for cid in 3518539845ade896063c631b766784271f05727f3fd2211521d49e90445b5666 a8d3a890d7f4080df849cf940e03435f959a29fc9721d0e18d6cc6f64a6083ea d8ef7f39c7af8d3448b2a56b8946f0d948f419e35b0500c7fd808a9fd4be3b8f; do
+          printf 'Exact failed PR697 container states (absence is inconclusive for daemon identity):\n'
+          for cid in c6676d264f4f41dd68a4e46f7fc120109aa9d4475ce2e725da11f5702a9bd3d9 90706aebfb03b73949c95334cd2f5a99234685021d6cf2a60e5516e3d4df12df; do
             if ! timeout --signal=TERM --kill-after=2s 10s docker inspect --type container --format 'id={{.Id}} name={{.Name}} status={{.State.Status}} running={{.State.Running}} dead={{.State.Dead}} pid={{.State.Pid}} exit={{.State.ExitCode}} started={{.State.StartedAt}} finished={{.State.FinishedAt}}' "$cid"; then
               printf 'container_unavailable=%s\n' "$cid"
+            else
+              timeout --signal=TERM --kill-after=2s 10s docker top "$cid" -eo pid,ppid,stat,wchan:24,comm || printf 'process_state_unavailable=%s\n' "$cid"
             fi
           done
-          printf 'Exact prior PR693 network states:\n'
-          for network in github_network_0cdd7d514c2448e0a20651a599765c95 github_network_4ce89c84407d49fb8295aaea496a8714 github_network_667ef012660746acba0d3a4ae086b485 github_network_cd467909cb3946578f6db8b1a1a613e4; do
+          printf 'Exact failed PR697 network states:\n'
+          for network in github_network_3c09333197fb4fcd81d0d02f4df5c5de github_network_3d4dbe97a4284ea18bd08417078d4e4a; do
             if ! timeout --signal=TERM --kill-after=2s 10s docker network inspect --format 'id={{.Id}} name={{.Name}} created={{.Created}} endpoints={{len .Containers}}' "$network"; then
               printf 'network_unavailable=%s\n' "$network"
             fi
