@@ -11,11 +11,11 @@ concurrency:
 
 jobs:
   inspect:
-    name: Inspect prior task resources
+    name: Read CI node device identity
     runs-on: [iluvatar-cicd-vllm-plugin]
     timeout-minutes: 5
     steps:
-      - name: Read node fingerprints and exact prior task resources
+      - name: Read cached CI device UUIDs without a compute context
         working-directory: ${{ runner.temp }}
         shell: bash
         run: |
@@ -28,18 +28,78 @@ jobs:
           printf 'node_hint=%s host_hint=%s\n' "${NODE_NAME:-${KUBERNETES_NODE_NAME:-}}" "${HOST_IP:-}"
           printf 'docker_daemon: '
           timeout --signal=TERM --kill-after=2s 10s docker info --format 'id={{.ID}} name={{.Name}} version={{.ServerVersion}} storage={{.Driver}}'
-          printf 'Exact failed PR697 container states (absence is inconclusive for daemon identity):\n'
-          for cid in c6676d264f4f41dd68a4e46f7fc120109aa9d4475ce2e725da11f5702a9bd3d9 90706aebfb03b73949c95334cd2f5a99234685021d6cf2a60e5516e3d4df12df; do
-            if ! timeout --signal=TERM --kill-after=2s 10s docker inspect --type container --format 'id={{.Id}} name={{.Name}} status={{.State.Status}} running={{.State.Running}} dead={{.State.Dead}} pid={{.State.Pid}} exit={{.State.ExitCode}} started={{.State.StartedAt}} finished={{.State.FinishedAt}}' "$cid"; then
-              printf 'container_unavailable=%s\n' "$cid"
+
+          image='harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-iluvatar-ci@sha256:e400f2a5da8d3020f86a0129463223d637401f9c7b3c0a7157f1c7f199d7adc6'
+          task_label="bi-identity-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cid_file="${RUNNER_TEMP}/${task_label}.cid"
+          if [[ -e "$cid_file" ]]; then
+            printf '::error::Task CID file already exists; refusing reuse.\n'
+            exit 1
+          fi
+
+          cleanup() {
+            original_status=$?
+            trap - EXIT INT TERM
+            cleanup_failed=0
+            if [[ -s "$cid_file" ]]; then
+              cid=$(cat "$cid_file")
+              printf 'task_container_id=%s\n' "$cid"
+              if [[ ! "$cid" =~ ^[0-9a-f]{64}$ ]]; then
+                printf '::error::Invalid full task CID; refusing cleanup.\n'
+                cleanup_failed=1
+              elif label=$(timeout --signal=TERM --kill-after=2s 10s docker inspect --type container --format '{{index .Config.Labels "codex.task"}}' "$cid" 2>/dev/null); then
+                if [[ "$label" == "$task_label" ]]; then
+                  timeout --signal=TERM --kill-after=2s 10s docker stop --time 3 "$cid" || cleanup_failed=1
+                  # --rm normally removes the stopped container automatically.
+                  if timeout --signal=TERM --kill-after=2s 10s docker inspect --type container "$cid" >/dev/null 2>&1; then
+                    timeout --signal=TERM --kill-after=2s 10s docker rm "$cid" || cleanup_failed=1
+                  fi
+                else
+                  printf '::error::Task label mismatch; refusing cleanup.\n'
+                  cleanup_failed=1
+                fi
+              else
+                printf 'task_container_already_removed_or_unavailable=%s\n' "$cid"
+              fi
+            fi
+            if remaining=$(timeout --signal=TERM --kill-after=2s 10s docker ps --all --quiet --no-trunc --filter "label=codex.task=${task_label}"); then
+              if [[ -n "$remaining" ]]; then
+                printf '::error::Task containers remain: %s\n' "$remaining"
+                cleanup_failed=1
+              else
+                printf 'task_container_list=empty\n'
+              fi
             else
-              timeout --signal=TERM --kill-after=2s 10s docker top "$cid" -eo pid,ppid,stat,wchan:24,comm || printf 'process_state_unavailable=%s\n' "$cid"
+              printf '::error::Cannot verify task container cleanup.\n'
+              cleanup_failed=1
             fi
-          done
-          printf 'Exact failed PR697 network states:\n'
-          for network in github_network_3c09333197fb4fcd81d0d02f4df5c5de github_network_3d4dbe97a4284ea18bd08417078d4e4a; do
-            if ! timeout --signal=TERM --kill-after=2s 10s docker network inspect --format 'id={{.Id}} name={{.Name}} created={{.Created}} endpoints={{len .Containers}}' "$network"; then
-              printf 'network_unavailable=%s\n' "$network"
+            if (( original_status == 0 && cleanup_failed != 0 )); then
+              original_status=1
             fi
-          done
-          printf 'Finished read-only inventory; no process, network, container or GPU state was changed.\n'
+            exit "$original_status"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+
+          # Inspect only the local cache. No image pull or dependency install.
+          timeout --signal=TERM --kill-after=2s 10s docker image inspect --format 'cached_image={{.Id}} repo_digests={{json .RepoDigests}}' "$image"
+          printf 'Management queries only: no Python, model, workspace or secret mounts.\n'
+          status=0
+          # Match the original CI device access, overriding its image entrypoint.
+          timeout --signal=TERM --kill-after=2s 15s docker run --rm --pull=never \
+            --name "$task_label" --label "codex.task=${task_label}" --cidfile "$cid_file" \
+            --network none --privileged --user root \
+            --mount type=bind,src=/dev,dst=/dev \
+            --mount type=bind,src=/usr/local/corex-4.5.0/lib64/libcuda.so.1,dst=/usr/local/corex/lib64/libcuda.so.1,readonly \
+            --mount type=bind,src=/usr/local/corex-4.5.0/lib64/libixml.so,dst=/usr/local/corex/lib64/libixml.so,readonly \
+            --mount type=bind,src=/usr/local/corex-4.5.0/bin/ixsmi,dst=/usr/local/corex/bin/ixsmi,readonly \
+            --entrypoint /bin/sh "$image" -c '
+              set -eu
+              printf "Management driver/device report:\n"
+              timeout --signal=TERM --kill-after=2s 10s /usr/local/corex/bin/ixsmi
+              printf "Hardware UUIDs:\n"
+              timeout --signal=TERM --kill-after=2s 10s /usr/local/corex/bin/ixsmi -L
+            ' || status=$?
+          printf 'management_query_exit=%s\n' "$status"
+          exit "$status"
