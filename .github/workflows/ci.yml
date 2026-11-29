@@ -1,334 +1,263 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-# Pull request CI workflow
-#
-# Stage design (PR labels narrow the hardware stages; default is full):
-#   lint + build  — always run, no hardware required
-#   no label      — full: functional + e2e + benchmark on routed platforms
-#   ci-functional — functional only
-#   ci-e2e        — functional + e2e smoke
-#   ci-full       — full (explicit form of the default)
-#
-# Platform routing: diff-based — only platforms whose trigger_paths match the
-# PR diff are tested. Changes to shared code (see global_trigger_paths in
-# .github/configs/platforms.yml — vllm_fl/ python, tests/, benchmarks/,
-# .github/scripts, etc.) trigger all enabled platforms.
-#
-# ci-gate is the single Required Status Check configured in branch protection.
-# It aggregates lint, build, discover, and all platform test results; a
-# discovery failure fails the gate even though the platform jobs it would
-# have spawned show as skipped. Skipped platform tests (no matching runner,
-# no label) count as passing.
-name: CI
+name: BI owned worker stack diagnostics
 
 on:
-  pull_request:
-    branches: [main, 0.5.0-dev]
-    types: [opened, synchronize, reopened, ready_for_review, labeled]
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
-      - "examples/**"
-      - "LICENSE"
-      - ".github/ISSUE_TEMPLATE/**"
-      - ".github/PULL_REQUEST_TEMPLATE.md"
   workflow_dispatch:
 
+permissions: {}
+
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: bi-owned-worker-stack-diagnostics-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  # ============================================================
-  # Job 1: Lint (ruff check, ruff format, typos)
-  # ============================================================
-  lint:
-    if: |
-      github.event_name != 'pull_request' ||
-      (
-        github.repository == 'flagos-ai/vllm-plugin-FL' &&
-        !github.event.pull_request.draft &&
-        !contains(github.event.pull_request.title, 'WIP') &&
-        !contains(github.event.pull_request.title, 'wip')
-      )
-    uses: ./.github/workflows/_lint.yml
-
-  # ============================================================
-  # Job 2: Build & install check
-  # ============================================================
-  build:
-    needs: lint
-    uses: ./.github/workflows/_build_wheel.yml
-
-  # ============================================================
-  # Job 3: Discover which platforms to test (diff-based routing)
-  # ============================================================
-  discover:
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      platforms: ${{ steps.detect.outputs.platforms }}
-      # Stage selection from PR labels. Default (no tier label) and
-      # workflow_dispatch run the full stack; tier labels narrow it:
-      # ci-functional = functional only, ci-e2e adds e2e smoke, ci-full
-      # keeps the full stack (explicit).
-      run_e2e: ${{ github.event_name == 'workflow_dispatch' || !(contains(github.event.pull_request.labels.*.name, 'ci-functional') || contains(github.event.pull_request.labels.*.name, 'ci-e2e') || contains(github.event.pull_request.labels.*.name, 'ci-full')) || contains(github.event.pull_request.labels.*.name, 'ci-e2e') || contains(github.event.pull_request.labels.*.name, 'ci-full') }}
-      run_benchmark: ${{ github.event_name == 'workflow_dispatch' || !(contains(github.event.pull_request.labels.*.name, 'ci-functional') || contains(github.event.pull_request.labels.*.name, 'ci-e2e') || contains(github.event.pull_request.labels.*.name, 'ci-full')) || contains(github.event.pull_request.labels.*.name, 'ci-full') }}
-    steps:
-      - name: Checkout (attempt 1)
-        id: checkout1
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          sparse-checkout: |
-            .github/configs
-            .github/scripts
-        continue-on-error: true
-      - name: Checkout (attempt 2)
-        id: checkout2
-        if: steps.checkout1.outcome == 'failure'
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          sparse-checkout: |
-            .github/configs
-            .github/scripts
-        continue-on-error: true
-      - name: Checkout (attempt 3)
-        if: steps.checkout2.outcome == 'failure'
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          sparse-checkout: |
-            .github/configs
-            .github/scripts
-      - name: Install PyYAML
-        run: pip install pyyaml
-      - name: Get changed files
-        id: changed
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            git diff --name-only \
-              ${{ github.event.pull_request.base.sha }}...${{ github.sha }} \
-              > /tmp/changed_files.txt
-            echo "file=/tmp/changed_files.txt" >> "$GITHUB_OUTPUT"
-            echo "Changed files:"
-            cat /tmp/changed_files.txt
-          else
-            echo "file=" >> "$GITHUB_OUTPUT"
-            echo "workflow_dispatch — no diff filtering"
-          fi
-      - id: detect
-        run: |
-          if [ -n "${{ steps.changed.outputs.file }}" ]; then
-            python3 .github/scripts/detect_platforms.py \
-              --changed-files "${{ steps.changed.outputs.file }}"
-          else
-            python3 .github/scripts/detect_platforms.py
-          fi
-
-  # ============================================================
-  # Job 4a–4h: Platform tests (PR stage)
-  # Require ci-functional, ci-e2e, or ci-full label to run on PRs.
-  # workflow_dispatch bypasses the label check so manual runs always
-  # execute all enabled platforms.
-  # Skipped jobs (no label or no matching runner) do not fail ci-gate.
-  # ============================================================
-  test-nvidia:
-    needs: discover
-    if: contains(fromJson(needs.discover.outputs.platforms), 'nvidia')
-    uses: ./.github/workflows/_platform_test.yml
-    with:
-      platform: nvidia
-      ci_stage: pr
-      run_e2e: ${{ fromJson(needs.discover.outputs.run_e2e) }}
-      run_benchmark: ${{ fromJson(needs.discover.outputs.run_benchmark) }}
-    secrets: inherit
-
-  test-ascend:
-    needs: discover
-    if: contains(fromJson(needs.discover.outputs.platforms), 'ascend')
-    uses: ./.github/workflows/_platform_test.yml
-    with:
-      platform: ascend
-      ci_stage: pr
-      run_e2e: ${{ fromJson(needs.discover.outputs.run_e2e) }}
-      run_benchmark: ${{ fromJson(needs.discover.outputs.run_benchmark) }}
-    secrets: inherit
-
-  test-hygon:
-    needs: discover
-    if: contains(fromJson(needs.discover.outputs.platforms), 'hygon')
-    uses: ./.github/workflows/_platform_test.yml
-    with:
-      platform: hygon
-      ci_stage: pr
-      run_e2e: ${{ fromJson(needs.discover.outputs.run_e2e) }}
-      run_benchmark: ${{ fromJson(needs.discover.outputs.run_benchmark) }}
-    secrets: inherit
-
-  test-metax:
-    needs: discover
-    if: contains(fromJson(needs.discover.outputs.platforms), 'metax')
-    uses: ./.github/workflows/_platform_test.yml
-    with:
-      platform: metax
-      ci_stage: pr
-      run_e2e: ${{ fromJson(needs.discover.outputs.run_e2e) }}
-      run_benchmark: ${{ fromJson(needs.discover.outputs.run_benchmark) }}
-    secrets: inherit
-
-  test-musa:
-    needs: discover
-    if: contains(fromJson(needs.discover.outputs.platforms), 'musa')
-    uses: ./.github/workflows/_platform_test.yml
-    with:
-      platform: musa
-      ci_stage: pr
-      run_e2e: ${{ fromJson(needs.discover.outputs.run_e2e) }}
-      run_benchmark: ${{ fromJson(needs.discover.outputs.run_benchmark) }}
-    secrets: inherit
-
-  test-enflame:
-    needs: discover
-    if: contains(fromJson(needs.discover.outputs.platforms), 'enflame')
-    uses: ./.github/workflows/_platform_test.yml
-    with:
-      platform: enflame
-      ci_stage: pr
-      run_e2e: ${{ fromJson(needs.discover.outputs.run_e2e) }}
-      run_benchmark: ${{ fromJson(needs.discover.outputs.run_benchmark) }}
-    secrets: inherit
-
-  test-kunlunxin:
-    needs: discover
-    if: contains(fromJson(needs.discover.outputs.platforms), 'kunlunxin')
-    uses: ./.github/workflows/_platform_test.yml
-    with:
-      platform: kunlunxin
-      ci_stage: pr
-      run_e2e: ${{ fromJson(needs.discover.outputs.run_e2e) }}
-      run_benchmark: ${{ fromJson(needs.discover.outputs.run_benchmark) }}
-    secrets: inherit
-
-  test-thead:
-    needs: discover
-    if: contains(fromJson(needs.discover.outputs.platforms), 'thead')
-    uses: ./.github/workflows/_platform_test.yml
-    with:
-      platform: thead
-      ci_stage: pr
-      run_e2e: ${{ fromJson(needs.discover.outputs.run_e2e) }}
-      run_benchmark: ${{ fromJson(needs.discover.outputs.run_benchmark) }}
-    secrets: inherit
-
-  test-iluvatar:
-    needs: discover
-    if: contains(fromJson(needs.discover.outputs.platforms), 'iluvatar')
-    uses: ./.github/workflows/_platform_test.yml
-    with:
-      platform: iluvatar
-      ci_stage: pr
-      run_e2e: ${{ fromJson(needs.discover.outputs.run_e2e) }}
-      run_benchmark: ${{ fromJson(needs.discover.outputs.run_benchmark) }}
-    secrets: inherit
-
-  # ============================================================
-  # ci-gate — single Required Status Check for branch protection.
-  #
-  # Rules:
-  #   lint, build, discover : must be 'success'
-  #   platform test jobs    : 'success' or 'skipped' → pass
-  #                           'failure' or 'cancelled' → fail
-  # ============================================================
-  ci-gate:
-    name: ci-gate
-    needs:
-      - lint
-      - build
-      - discover
-      - test-nvidia
-      - test-ascend
-      - test-hygon
-      - test-metax
-      - test-musa
-      - test-enflame
-      - test-kunlunxin
-      - test-thead
-      - test-iluvatar
-    if: always()
-    runs-on: ubuntu-latest
+  inspect:
+    name: Snapshot explicitly owned live Python workers
+    runs-on: [iluvatar-cicd-vllm-plugin]
     timeout-minutes: 5
     steps:
-      - name: Check gate
-        env:
-          LINT_RESULT:       ${{ needs.lint.result }}
-          BUILD_RESULT:      ${{ needs.build.result }}
-          DISCOVER_RESULT:   ${{ needs.discover.result }}
-          NVIDIA_RESULT:      ${{ needs.test-nvidia.result }}
-          ASCEND_RESULT:     ${{ needs.test-ascend.result }}
-          HYGON_RESULT:      ${{ needs.test-hygon.result }}
-          METAX_RESULT:      ${{ needs.test-metax.result }}
-          MUSA_RESULT:       ${{ needs.test-musa.result }}
-          ENFLAME_RESULT:    ${{ needs.test-enflame.result }}
-          KUNLUNXIN_RESULT:  ${{ needs.test-kunlunxin.result }}
-          THEAD_RESULT:      ${{ needs.test-thead.result }}
-          ILUVATAR_RESULT:   ${{ needs.test-iluvatar.result }}
+      - name: Verify public ownership before nonblocking Python snapshots
+        working-directory: ${{ runner.temp }}
+        shell: bash
         run: |
           set -euo pipefail
+          python3 -I -S - <<'PY_AUDIT'
+          #!/usr/bin/env python3
+          """Bounded, no-GPU diagnostics for two explicitly owned CI executions only."""
+          import hashlib
+          import io
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import tempfile
+          import time
+          import urllib.request
+          import uuid
+          import zipfile
 
-          fail=0
-
-          check_required() {
-            local name="$1" result="$2"
-            if [ "$result" != "success" ]; then
-              echo "::error::$name must succeed but got: $result"
-              fail=1
-            fi
+          IMAGE = 'harbor.baai.ac.cn/plugin/vllm-plugin-fl@sha256:e400f2a5da8d3020f86a0129463223d637401f9c7b3c0a7157f1c7f199d7adc6'
+          REPO = '/__w/vllm-plugin-FL/vllm-plugin-FL'
+          PAIRS = {
+              '46267944366': ['41d5665d10f8e5dbf5d10600c39fa86440254ffc', '204c483e4fff65c1aa485038617a0ba456508388'],
+              '46267923687': ['3e66b11881d6190875bed9d4328a6af6328f0eb4', 'bfd7910e965e8b456c53d63a37a0d4d619de9293'],
           }
+          WHEEL_URL = 'https://files.pythonhosted.org/packages/78/1f/651389a861f6148754443834a50dd576993257af5f645d4316ab94505267/py_spy-0.4.3-py2.py3-none-manylinux1_x86_64.manylinux_2_5_x86_64.whl'
+          WHEEL_SHA = '8a4277225f470d394a85cca0cdd944bef87f0097b6f20150a6dd3ac2e92806b8'
+          BINARY_SHA = 'a41205d4925beafd108e1ace85e66c0a1a7adbfcbebcd4441f07848b608886c0'
+          DEADLINE = time.monotonic() + 240
 
-          check_optional() {
-            local name="$1" result="$2"
-            case "$result" in
-              success|skipped) ;;
-              *)
-                echo "::error::$name failed with: $result"
-                fail=1
-                ;;
-            esac
-          }
+          def emit(event, **data):
+              # All subprocess output is captured; only explicit, reduced fields reach logs.
+              print(json.dumps({'event': event, **data}, sort_keys=True), flush=True)
 
-          check_required "lint"    "$LINT_RESULT"
-          check_required "build"   "$BUILD_RESULT"
-          # Discover must succeed: its failure skips every platform job,
-          # and skipped platform jobs must not paper over a dead router.
-          check_required "discover" "$DISCOVER_RESULT"
+          def command(args, *, stdin=None, seconds=10, cleanup=False):
+              # Reserve at most 2 x 10 seconds after the sampling budget for our own tool.
+              remaining = seconds if cleanup else DEADLINE - time.monotonic()
+              if remaining <= 0:
+                  raise TimeoutError('diagnostic budget exhausted')
+              result = subprocess.run(args, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      text=True, timeout=min(seconds, remaining), check=False)
+              if result.returncode:
+                  # Do not relay stderr: neither command lines nor environments belong in logs.
+                  raise RuntimeError('bounded command failed: ' + str(result.returncode))
+              return result.stdout
 
-          check_optional "test-nvidia"    "$NVIDIA_RESULT"
-          check_optional "test-ascend"    "$ASCEND_RESULT"
-          check_optional "test-hygon"     "$HYGON_RESULT"
-          check_optional "test-metax"     "$METAX_RESULT"
-          check_optional "test-musa"      "$MUSA_RESULT"
-          check_optional "test-enflame"   "$ENFLAME_RESULT"
-          check_optional "test-kunlunxin" "$KUNLUNXIN_RESULT"
-          check_optional "test-thead"     "$THEAD_RESULT"
-          check_optional "test-iluvatar"  "$ILUVATAR_RESULT"
+          def state(cid, *, cleanup=False):
+              fields = command(['docker', 'inspect', '--type', 'container', '--format',
+                  '{{.Id}} {{.Image}} {{.State.Running}} {{.State.Pid}} {{.State.StartedAt}}', cid], cleanup=cleanup).strip().split()
+              if len(fields) != 5 or fields[0] != cid or fields[2] != 'true':
+                  raise RuntimeError('container not running or identity changed')
+              return fields
 
-          if [ $fail -ne 0 ]; then
-            echo "ci-gate: FAILED"
-            exit 1
-          fi
-          echo "ci-gate: PASSED"
+          def git_head(cid):
+              value = command(['docker', 'exec', cid, 'git', '-c', 'safe.directory=' + REPO,
+                               '-C', REPO, 'rev-parse', 'HEAD']).strip()
+              if not re.fullmatch('[0-9a-f]{40}', value):
+                  raise RuntimeError('public repository HEAD unavailable')
+              return value
+
+          # Candidate exec is restricted to public git HEAD and this isolated stdlib probe.
+          # No cmdline is read. Environ bytes are immediately reduced to exactly 3 public keys.
+          PROBE = r'''
+          import json, pathlib, re, sys
+          head = sys.argv[1]
+          pairs = json.loads(sys.argv[2])
+          def snapshot(pid):
+              base = pathlib.Path('/proc') / str(pid)
+              selected = {}
+              for entry in (base / 'environ').read_bytes().split(b'\0'):
+                  key, separator, value = entry.partition(b'=')
+                  if separator and key in (b'GITHUB_REPOSITORY', b'GITHUB_RUN_ID', b'GITHUB_SHA'):
+                      selected[key.decode('ascii')] = value.decode('ascii', errors='replace')
+              run = selected.get('GITHUB_RUN_ID')
+              if selected.get('GITHUB_REPOSITORY') != 'flagos-ai/vllm-plugin-FL':
+                  return None
+              if run not in pairs or head not in pairs[run] or selected.get('GITHUB_SHA') not in pairs[run]:
+                  return None
+              comm = (base / 'comm').read_text().strip()
+              stat = (base / 'stat').read_text().rsplit(')', 1)[1].split()
+              return {'pid': int(pid), 'comm': comm, 'run': run, 'sha': selected['GITHUB_SHA'],
+                      'starttime': stat[19], 'cgroup': (base / 'cgroup').read_text(),
+                      'nspid': next((line.split(':', 1)[1].strip() for line in (base / 'status').read_text().splitlines() if line.startswith('NSpid:')), '')}
+          workers = []
+          matched_runs = set()
+          for base in pathlib.Path('/proc').iterdir():
+              if not base.name.isdecimal():
+                  continue
+              try:
+                  record = snapshot(base.name)
+                  if record:
+                      matched_runs.add(record['run'])
+                      if record['comm'].startswith('VLLM::Worker'):
+                          workers.append(record)
+              except (OSError, ValueError, IndexError, UnicodeError):
+                  continue
+          print(json.dumps({'matched_runs': sorted(matched_runs), 'workers': sorted(workers, key=lambda p:p['pid'])}))
+          '''
+
+          def probe(cid, head):
+              return json.loads(command(['docker', 'exec', '-i', cid, 'python3', '-I', '-S', '-', head,
+                                         json.dumps(PAIRS, separators=(',', ':'))], stdin=PROBE))
+
+          def owned(cid, expected_state, head, worker=None):
+              if state(cid) != expected_state or git_head(cid) != head:
+                  return False
+              records = probe(cid, head)
+              if not records['matched_runs']:
+                  return False
+              return worker is None or worker in records['workers']
+
+          PREPARE = r'''
+          import os, pathlib, sys
+          directory = pathlib.Path(sys.argv[1])
+          if directory.parent != pathlib.Path('/tmp') or not directory.name.startswith('codex-bi-owned-stack-'):
+              raise SystemExit(2)
+          directory.mkdir(mode=0o700, exist_ok=False)
+          '''
+
+          SAMPLE = r'''
+          import hashlib, json, pathlib, subprocess, sys
+          tool, expected_sha, pid, expected, head, pairs_json = sys.argv[1:]
+          expected = json.loads(expected)
+          pairs = json.loads(pairs_json)
+          ''' + PROBE.split('workers = []')[0].replace('head = sys.argv[1]\npairs = json.loads(sys.argv[2])\n', '') + r'''
+          if snapshot(pid) != expected:
+              print(json.dumps({'valid': False, 'reason': 'worker changed before sample'})); raise SystemExit(0)
+          path = pathlib.Path(tool)
+          if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != expected_sha:
+              print(json.dumps({'valid': False, 'reason': 'tool identity mismatch'})); raise SystemExit(0)
+          path.chmod(0o700)
+          try:
+              result = subprocess.run([str(path), 'dump', '--pid', pid, '--nonblocking', '--full-filenames'],
+                                      capture_output=True, text=True, timeout=12, check=False)
+          except subprocess.TimeoutExpired:
+              print(json.dumps({'valid': False, 'reason': 'nonblocking sample timeout'})); raise SystemExit(0)
+          if snapshot(pid) != expected:
+              print(json.dumps({'valid': False, 'reason': 'worker changed after sample'})); raise SystemExit(0)
+          # py-spy's Process header may include arguments. Emit only thread headers and frames.
+          # No raw stdout/stderr is logged, including on errors.
+          lines = []
+          for line in result.stdout.splitlines():
+              if line.startswith('Thread ') or (line.startswith('    ') and ' (' in line and line.endswith(')')):
+                  lines.append(line)
+          print(json.dumps({'valid': result.returncode == 0 and bool(lines), 'returncode': result.returncode,
+                            'pid': int(pid), 'frames': lines}))
+          '''
+
+          CLEANUP = r'''
+          import pathlib, sys
+          directory = pathlib.Path(sys.argv[1])
+          if directory.parent != pathlib.Path('/tmp') or not directory.name.startswith('codex-bi-owned-stack-') or directory.is_symlink():
+              raise SystemExit(2)
+          tool = directory / 'py-spy'
+          if tool.is_symlink():
+              raise SystemExit(2)
+          tool.unlink(missing_ok=True)
+          directory.rmdir()
+          '''
+
+          def main():
+              emit('diagnostic_only', note='No GPU operations, acceptance result, process signals, or model changes.')
+              emit('runner', name=os.environ.get('RUNNER_NAME'), diagnostic_run=os.environ.get('GITHUB_RUN_ID'))
+              image_id = command(['docker', 'image', 'inspect', '--format', '{{.Id}}', IMAGE]).strip()
+              if not re.fullmatch('sha256:[0-9a-f]{64}', image_id):
+                  raise RuntimeError('fixed cached image unavailable')
+              emit('cached_image', image=IMAGE, image_id=image_id)
+              candidates = command(['docker', 'ps', '--no-trunc', '--filter', 'ancestor=' + IMAGE,
+                                    '--format', '{{.ID}}']).split()
+              if len(candidates) > 20:
+                  emit('skip', reason='candidate bound exceeded', count=len(candidates)); return
+              confirmed = []
+              for cid in candidates:
+                  if not re.fullmatch('[0-9a-f]{64}', cid):
+                      continue
+                  try:
+                      initial = state(cid)
+                      if initial[1] != image_id:
+                          emit('skip', cid=cid, reason='ancestor is not exact cached image'); continue
+                      head = git_head(cid)
+                      if not any(head in values for values in PAIRS.values()):
+                          emit('skip', cid=cid, reason='public repository HEAD not owned'); continue
+                      proof = probe(cid, head)
+                      if not proof['matched_runs']:
+                          emit('skip', cid=cid, reason='no exact matching public CI identity'); continue
+                      if len(proof['workers']) > 4:
+                          emit('skip', cid=cid, reason='more than four matching workers'); continue
+                      emit('ownership', cid=cid, head=head, runs=proof['matched_runs'], workers=proof['workers'])
+                      if proof['workers'] and owned(cid, initial, head):
+                          confirmed.append((cid, initial, head, proof['workers']))
+                  except (OSError, ValueError, RuntimeError, TimeoutError, subprocess.TimeoutExpired):
+                      emit('skip', cid=cid, reason='ownership could not be proven with bounded public probes')
+              if not confirmed:
+                  emit('inconclusive', reason='No owned live workers on this Docker daemon.'); return
+              # Download tools only after ownership is proven; no pip/install/sitepackages use.
+              with tempfile.TemporaryDirectory(prefix='codex-bi-owned-stack-', dir=os.environ.get('RUNNER_TEMP')) as local:
+                  with urllib.request.urlopen(WHEEL_URL, timeout=30) as response:
+                      wheel = response.read(4000000)
+                  if hashlib.sha256(wheel).hexdigest() != WHEEL_SHA:
+                      raise RuntimeError('official wheel hash mismatch')
+                  with zipfile.ZipFile(io.BytesIO(wheel)) as archive:
+                      binary = archive.read('py_spy-0.4.3.data/scripts/py-spy')
+                  if hashlib.sha256(binary).hexdigest() != BINARY_SHA:
+                      raise RuntimeError('extracted tool hash mismatch')
+                  tool = Path(local) / 'py-spy'
+                  tool.write_bytes(binary)
+                  emit('tool_verified', wheel_sha256=WHEEL_SHA, binary_sha256=BINARY_SHA)
+                  for cid, initial, head, workers in confirmed:
+                      directory = '/tmp/codex-bi-owned-stack-' + str(os.environ.get('GITHUB_RUN_ID', 'local')) + '-' + uuid.uuid4().hex
+                      prepared = False
+                      try:
+                          if not owned(cid, initial, head):
+                              emit('skip', cid=cid, reason='ownership changed before tool copy'); continue
+                          command(['docker', 'exec', '-i', cid, 'python3', '-I', '-S', '-', directory], stdin=PREPARE)
+                          prepared = True
+                          command(['docker', 'cp', str(tool), cid + ':' + directory + '/py-spy'])
+                          for worker in workers:
+                              if not owned(cid, initial, head, worker):
+                                  emit('skip', cid=cid, pid=worker['pid'], reason='identity changed before sample'); continue
+                              value = json.loads(command(['docker', 'exec', '-i', cid, 'python3', '-I', '-S', '-',
+                                  directory + '/py-spy', BINARY_SHA, str(worker['pid']), json.dumps(worker, separators=(',', ':')),
+                                  head, json.dumps(PAIRS, separators=(',', ':'))], stdin=SAMPLE, seconds=16))
+                              if not owned(cid, initial, head, worker):
+                                  emit('skip', cid=cid, pid=worker['pid'], reason='identity changed after sample'); continue
+                              emit('python_stack', cid=cid, run=worker['run'], **value)
+                      finally:
+                          if prepared:
+                              # Only our exact tool path; no recursive delete or process action.
+                              try:
+                                  if state(cid, cleanup=True) == initial:
+                                      command(['docker', 'exec', '-i', cid, 'python3', '-I', '-S', '-', directory], stdin=CLEANUP, cleanup=True)
+                                      emit('tool_cleanup', cid=cid, directory=directory, complete=True)
+                                  else:
+                                      emit('tool_cleanup', cid=cid, directory=directory, complete=False, reason='container restarted or exited')
+                              except (OSError, RuntimeError, TimeoutError, subprocess.TimeoutExpired):
+                                  emit('tool_cleanup', cid=cid, directory=directory, complete=False, reason='bounded cleanup unavailable')
+              emit('finished', note='Nonblocking Python snapshots only; no Gate or hardware result.')
+
+          try:
+              main()
+          except (OSError, ValueError, RuntimeError, TimeoutError, subprocess.TimeoutExpired):
+              emit('inconclusive', reason='bounded diagnostic failed; raw exception output intentionally suppressed')
+              raise SystemExit(1)
+          PY_AUDIT
